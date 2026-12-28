@@ -1,6 +1,27 @@
 services:
+  ui:
+    build:
+      context: .
+      target: ui
+    environment:
+      RAG_API_URL: http://api:8000
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-5242880}
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+
   api:
-    build: .
+    build:
+      context: .
+      target: api
     env_file: .env
     environment:
       QDRANT_URL: http://qdrant:6333

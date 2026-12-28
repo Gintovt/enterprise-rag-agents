@@ -2,25 +2,25 @@
 
 [![CI](https://github.com/Gintovt/enterprise-rag-agents/actions/workflows/ci.yml/badge.svg)](https://github.com/Gintovt/enterprise-rag-agents/actions/workflows/ci.yml)
 
-Upload a PDF or UTF-8 text file, ask a business question, and inspect the exact excerpts behind the answer. FastAPI serves the API. LangGraph coordinates routing, retrieval, generation and review. Qdrant persists the searchable text and its vectors.
+Upload a PDF or UTF-8 text file, ask a business question, and inspect the exact excerpts behind the answer. The Streamlit web interface calls FastAPI over HTTP. LangGraph coordinates routing, retrieval, generation and review. Qdrant persists the searchable text and its vectors.
 
 ## How an answer is built
 
 ```mermaid
 flowchart TD
-    Start([Question]) --> R{Router}
-    R -->|General| Help[Explain supported tasks]
-    R -->|Document question| Search[Retriever · filtered cosine search]
-    R -->|Summary| Scroll[Retriever · filtered scroll]
-    Search --> Context{Any excerpts?}
+    Start["Question"] --> R["Router"]
+    R -->|General| Help["Explain supported tasks"]
+    R -->|Document question| Search["Retriever - filtered cosine search"]
+    R -->|Summary| Scroll["Retriever - filtered scroll"]
+    Search --> Context["Any excerpts?"]
     Scroll --> Context
-    Context -->|No| Empty[Return no_context]
-    Context -->|Yes| G[Generator · draft claims and citation IDs]
-    G --> C{Critic · validate IDs and check evidence}
-    C -->|Grounded| Answer[Render verified answer and sources]
-    C -->|Rejected on first attempt| Feedback[Return feedback]
+    Context -->|No| Empty["Return no_context"]
+    Context -->|Yes| G["Generator - draft claims and citation IDs"]
+    G --> C["Critic - validate IDs and check evidence"]
+    C -->|Grounded| Answer["Render verified answer and sources"]
+    C -->|Rejected on first attempt| Feedback["Return feedback"]
     Feedback --> G
-    C -->|Empty draft or second rejection| Stop[Abstain · unverified]
+    C -->|Empty draft or second rejection| Stop["Abstain - unverified"]
 ```
 
 1. **Ingestion** parses PDFs page by page with pypdf. `RecursiveCharacterTextSplitter` creates chunks of up to 1,000 characters with up to 150 characters of overlap. TXT files use page 1. The OpenAI SDK embeds batches of up to 32 chunks before the service writes points to Qdrant.
@@ -42,16 +42,26 @@ cp .env.example .env
 # Edit .env and set OPENAI_API_KEY before starting.
 docker compose up --build -d --wait
 curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8501/_stcore/health
 ```
 
-The API binds to the host loopback interface on port 8000. Open [Swagger UI](http://127.0.0.1:8000/docs) for the schema. Compose places Qdrant on the internal network, sets `QDRANT_URL=http://qdrant:6333` and stores data in the `vectors` volume. Leave `QDRANT_API_KEY` empty for this bundled server.
+Open [Document chat](http://127.0.0.1:8501) in a browser or [Swagger UI](http://127.0.0.1:8000/docs) for the REST schema. Both ports bind to the host loopback interface. Compose waits for Qdrant, starts FastAPI and then starts Streamlit. Only the API container receives the provider key. The UI calls `http://api:8000` from inside the Compose network.
+
+Qdrant is reachable inside the stack at `http://qdrant:6333` and stores data in the `vectors` volume. Leave `QDRANT_API_KEY` empty for this bundled server.
 
 ```bash
-docker compose logs -f api
+docker compose logs -f api ui
 docker compose down
 ```
 
 Stopping the stack preserves the named volume. Removing it deletes the indexed documents.
+
+## Use the Streamlit interface
+
+1. If the API requires authentication, open **API key** in the sidebar and enter the shared `API_KEY`. Keep `OPENAI_API_KEY` on the backend. **Connected** reports the public health check, which does not test the shared key.
+2. Choose a PDF or TXT file and click **Index document**. The app selects the uploaded version by document ID. To search across sessions, choose **All indexed documents**. Use **Search settings** to filter by exact filename or page and adjust the excerpt limit.
+3. Type a question or choose **Summarize**, **Key figures** or **Deadlines**. Expand **Sources** to review numbered excerpts, pages and document IDs. **Agent trace** shows the route, retrieval and grading attempts. A partial summary warning means only a subset of matching excerpts was used.
+4. **New chat** clears the displayed conversation. Each question runs independently. The last 30 successful exchanges and the list of uploads are held in the current browser session. Reloading resets that session. Indexed text remains in Qdrant.
 
 ## Run locally
 
@@ -63,6 +73,14 @@ cp .env.example .env
 uv sync --locked --python 3.12
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
+
+Leave the API running. In a second terminal in the repository root, start [Streamlit](http://127.0.0.1:8501).
+
+```bash
+uv run python -m streamlit run app/ui.py
+```
+
+The default sync installs both the `ui` and `dev` dependency groups. The Docker targets install the API and UI dependencies separately.
 
 With an empty `QDRANT_URL`, the app opens embedded Qdrant under `data/qdrant`. Run one process per local storage directory. Use a Qdrant server for shared storage. Local data and Compose data are independent.
 
@@ -142,7 +160,8 @@ Environment variables override `.env`. See [.env.example](.env.example) for defa
 | `COLLECTION` | Qdrant collection name |
 | `MIN_SCORE` | Minimum cosine score for semantic queries, default 0.25 |
 | `MAX_UPLOAD_BYTES` | File size cap, default 5 MiB, configurable up to 20 MiB |
-| `API_KEY` | Optional shared key for both POST routes |
+| `API_KEY` | Optional shared key for both POST routes, entered manually in Streamlit |
+| `RAG_API_URL` | API root as seen from Streamlit, default `http://127.0.0.1:8000`. Compose overrides this value |
 
 Use a fresh collection and re-ingest when changing the embedding model, even if the vector size matches. Startup rejects incompatible dimensions or distance metrics. Tune the score threshold with representative questions.
 
@@ -163,4 +182,4 @@ uv run mypy
 uv run pytest
 ```
 
-The tests run without model credentials. They exercise the real graph, temporary Qdrant storage, PDF extraction, metadata filtering, persistence, citation rejection and bounded retries. Provider calls are mocked. GitHub Actions runs the checks on Python 3.11 and 3.12 and starts the Compose stack with a placeholder key for a health probe.
+The tests run without model credentials. They exercise the real graph, temporary Qdrant storage, PDF extraction, metadata filtering, persistence, citation rejection and bounded retries. Streamlit tests use a simulated API. Provider calls are mocked. GitHub Actions runs the checks on Python 3.11 and 3.12 and starts the Compose stack with a placeholder key to check both services and connectivity from the UI to the API.

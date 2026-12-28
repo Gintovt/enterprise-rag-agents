@@ -16,12 +16,20 @@ dependencies = [
 ]
 
 [dependency-groups]
+ui = [
+  "httpx>=0.28,<1",
+  "pydantic-settings>=2.10,<3",
+  "streamlit>=1.55,<2",
+]
 dev = [
   "httpx>=0.28,<1",
   "mypy>=1.18,<2",
   "pytest>=9,<10",
   "ruff>=0.14,<1",
 ]
+
+[tool.uv]
+default-groups = ["dev", "ui"]
 
 [tool.ruff]
 target-version = "py311"
