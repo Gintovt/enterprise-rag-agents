@@ -8,6 +8,10 @@ import streamlit as st
 from app.models import Answer, Filters, Question, UploadResult
 from app.ui_client import DocumentAPI, RequestFailed, UISettings
 
+SAMPLE = (
+    b"Revenue grew 8% in Q2 to $2.4 million. Operating costs fell 3%. "
+    b"The renewal deadline for the Orion contract is 15 September 2027."
+)
 PROMPTS = [
     ("Summarize", ":material/short_text:", "Summarize the main points of the selected documents."),
     (
@@ -34,22 +38,31 @@ def sidebar(api: DocumentAPI, settings: UISettings) -> tuple[Filters, int]:
         label_visibility="collapsed",
         max_upload_size=ceil(settings.max_upload_bytes / 1024**2),
     )
-    if (
-        st.button(
-            "Index document",
-            icon=":material/add:",
-            type="primary",
-            width="stretch",
-            disabled=file is None,
+    upload = st.button(
+        "Index document",
+        icon=":material/add:",
+        type="primary",
+        width="stretch",
+        disabled=file is None,
+    )
+    sample = api.demo_mode and st.button(
+        "Try a sample report",
+        icon=":material/science:",
+        width="stretch",
+        help="Index a short fictional report in the demo collection.",
+    )
+    if sample or (upload and file is not None):
+        name, content = (
+            ("sample-report.txt", SAMPLE)
+            if sample or file is None
+            else (file.name, file.getvalue())
         )
-        and file is not None
-    ):
-        if file.size > settings.max_upload_bytes:
+        if len(content) > settings.max_upload_bytes:
             st.error(f"Choose a file up to {settings.max_upload_bytes:,} bytes.")
         else:
             try:
                 with st.spinner("Indexing document…"):
-                    result = api.upload(file.name, file.getvalue())
+                    result = api.upload(name, content)
             except RequestFailed as exc:
                 st.error(str(exc))
             else:
@@ -57,7 +70,10 @@ def sidebar(api: DocumentAPI, settings: UISettings) -> tuple[Filters, int]:
                 st.session_state.scope = result.document_id
                 st.session_state.page = None
                 st.session_state.filename = ""
-                st.success(f"Indexed {result.chunks} excerpt(s).")
+                if sample:
+                    st.success("Sample ready. Ask “How did revenue change in Q2?”")
+                else:
+                    st.success(f"Indexed {result.chunks} excerpt(s).")
     st.divider()
 
     def label(doc_id: str) -> str:
@@ -170,10 +186,12 @@ def main() -> None:
     ) as client:
         api = DocumentAPI(client)
         if api.ready():
-            connection.badge("Connected", color="green")
+            connection.badge("Local demo" if api.demo_mode else "Connected", color="green")
+            if api.demo_mode:
+                st.sidebar.caption("Local keyword search and quoted answers. No model key needed.")
         else:
             connection.badge("Offline", color="red")
-            st.warning("API unavailable. Check the API address, provider key and Qdrant.")
+            st.warning("API unavailable. Check the API address and Qdrant.")
             if st.button("Reconnect", icon=":material/refresh:"):
                 st.rerun()
         with st.sidebar:

@@ -34,11 +34,16 @@ ERRORS = {
 class DocumentAPI:
     def __init__(self, client: httpx.Client) -> None:
         self.client = client
+        self.demo_mode = False
 
     def ready(self) -> bool:
         try:
             response = self.client.get("/health", timeout=3)
-            return response.is_success and response.json() == {"status": "ok"}
+            data = response.json()
+            if not response.is_success or not isinstance(data, dict) or data.get("status") != "ok":
+                return False
+            self.demo_mode = data.get("demo_mode") is True
+            return True
         except (httpx.HTTPError, ValueError):
             return False
 

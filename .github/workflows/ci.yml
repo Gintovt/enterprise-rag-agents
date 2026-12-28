@@ -34,13 +34,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Start Streamlit, API and vector database
+      - name: Start the demo without an env file or API credentials
         run: |
-          echo 'OPENAI_API_KEY=offline-smoke-test' > .env
           docker compose up --build --wait --wait-timeout 120
           curl --fail --show-error http://127.0.0.1:8000/health
           curl --fail --show-error http://127.0.0.1:8501/_stcore/health
-          docker compose exec -T ui python -c "import urllib.request; urllib.request.urlopen('http://api:8000/health', timeout=5).close()"
+      - name: Index a sample and ask through Streamlit, FastAPI and Qdrant
+        run: |
+          docker compose exec -T ui python - <<'PY'
+          from streamlit.testing.v1 import AppTest
+
+          app = AppTest.from_file("app/ui.py", default_timeout=30).run()
+          assert not app.exception
+          next(b for b in app.button if b.label == "Try a sample report").click().run()
+          assert not app.exception and app.selectbox(key="scope").value
+          app.chat_input[0].set_value("How did revenue change in Q2?").run()
+          assert not app.error and not app.exception
+          output = [el.value for el in app.text]
+          assert "Revenue grew 8% in Q2 to $2.4 million. [1]" in output, output
+          assert "[1]  sample-report.txt" in output, output
+          assert any("critic:pass" in line for line in output), output
+          PY
       - if: failure()
         run: docker compose logs
       - if: always()

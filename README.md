@@ -4,6 +4,34 @@
 
 Upload a PDF or UTF-8 text file, ask a business question, and inspect the exact excerpts behind the answer. The Streamlit web interface calls FastAPI over HTTP. LangGraph coordinates routing, retrieval, generation and review. Qdrant persists the searchable text and its vectors.
 
+## One-command demo
+
+From the repository root, run this single command with Docker Compose v2. **No `.env` file, API key or model download is required.** The first build needs internet access to fetch container images and Python dependencies.
+
+```bash
+docker compose up --build -d --wait
+```
+
+1. Open [Document chat](http://127.0.0.1:8501). The sidebar should show **Local demo**.
+2. Click **Try a sample report** to index a fictional report in Qdrant, or upload your own PDF or UTF-8 TXT file and click **Index document**.
+3. For the sample, ask **How did revenue change in Q2?** The expected answer is `Revenue grew 8% in Q2 to $2.4 million. [1]`. Expand **Sources** to inspect the text behind `[1]` and **Agent trace** to see how the graph handled the question.
+
+The demo runs the same upload, retrieval and citation pipeline as live mode. A local mock provider hashes words into deterministic 1,536-dimensional vectors. It routes English and Russian requests with rules, ranks sentences from retrieved chunks by keyword overlap and returns up to three matching quotations. Summaries select up to five sentences. The demo critic checks that each quoted sentence occurs in its cited excerpt. A missing match gives `no_context` or `unverified`.
+
+Use the language and terminology of the source. This extractive demo cannot reliably interpret paraphrases, translate, calculate new values or verify that the original document is correct. The bundled stack performs model operations locally and makes no OpenAI requests in demo mode.
+
+## Switch to a live provider
+
+Copy `.env.example` to `.env`, set `DEMO_MODE=false`, and supply a valid `OPENAI_API_KEY`. Adjust `OPENAI_BASE_URL` and the model settings when using a compatible provider. Run the same Compose command again. The provider must support chat completions with JSON object mode, `max_completion_tokens` and embeddings.
+
+| Configuration | Effective mode |
+| --- | --- |
+| `DEMO_MODE=true` (default), with or without a key | Local demo |
+| `DEMO_MODE=false` with a missing, blank or recognized placeholder key | Local demo |
+| `DEMO_MODE=false` with a configured provider key | Live provider |
+
+The service cannot validate arbitrary credentials offline. A rejected live request returns HTTP 503. Check `GET /health` for the effective `demo_mode` flag. Demo vectors live in `<COLLECTION>_demo_v1` and live vectors in `<COLLECTION>`. Index files separately in each mode. Switching back restores access to the previous collection.
+
 ## How an answer is built
 
 ```mermaid
@@ -23,23 +51,21 @@ flowchart TD
     C -->|Empty draft or second rejection| Stop["Abstain - unverified"]
 ```
 
-1. **Ingestion** parses PDFs page by page with pypdf. `RecursiveCharacterTextSplitter` creates chunks of up to 1,000 characters with up to 150 characters of overlap. TXT files use page 1. The OpenAI SDK embeds batches of up to 32 chunks before the service writes points to Qdrant.
+1. **Ingestion** parses PDFs page by page with pypdf. `RecursiveCharacterTextSplitter` creates chunks of up to 1,000 characters with up to 150 characters of overlap. TXT files use page 1. The selected provider embeds the chunks before the service writes points to Qdrant.
 2. **Router** classifies the request. General questions receive a short help message. Business facts and summaries require evidence.
 3. **Retriever** applies exact metadata filters in Qdrant. Questions use cosine similarity and a minimum score. Summaries scroll matching points and sort the selected excerpts into document order. If there are more matches than `top_k`, the summary covers a subset and `context_truncated` is true. Use a document ID to avoid mixing files.
 4. **Generator** receives numbered excerpts as untrusted data. It returns claims with structured citation IDs. The server rejects invented IDs, duplicates within a claim and inline citation labels.
-5. **Critic** makes a separate model call to check each claim against its cited evidence. One rejection can trigger one rewrite using the same excerpts and feedback. There are **two generation attempts total**. An empty draft or final rejection returns no claims or sources. Successful answers get server-generated labels in first-use order.
+5. **Critic** checks each claim against its cited evidence using exact quotation checks in demo mode or a separate model call in live mode. One rejection can trigger one rewrite using the same excerpts and feedback. There are **two generation attempts total**. An empty draft or final rejection returns no claims or sources. Successful answers get server-generated labels in first-use order.
 
 A `verified` response means the configured grader accepted the claims. Models can miss errors, including errors induced by malicious text. Review the returned excerpts before using an answer for a consequential decision.
 
 ## Run with Docker Compose
 
-You need Docker with Compose v2 and an OpenAI-compatible provider supporting chat completions with JSON object mode, `max_completion_tokens` and embeddings.
+To start from a fresh checkout and check both services, run the following commands.
 
 ```bash
 git clone https://github.com/Gintovt/enterprise-rag-agents.git
 cd enterprise-rag-agents
-cp .env.example .env
-# Edit .env and set OPENAI_API_KEY before starting.
 docker compose up --build -d --wait
 curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8501/_stcore/health
@@ -65,11 +91,9 @@ Stopping the stack preserves the named volume. Removing it deletes the indexed d
 
 ## Run locally
 
-Install Python 3.11+ and [uv](https://docs.astral.sh/uv/). Run the following in the repository root. PowerShell users can use `Copy-Item .env.example .env` for the copy step.
+Install Python 3.11+ and [uv](https://docs.astral.sh/uv/). Run the following in the repository root. The local server also defaults to demo mode.
 
 ```bash
-cp .env.example .env
-# Edit .env and set OPENAI_API_KEY.
 uv sync --locked --python 3.12
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
@@ -145,7 +169,7 @@ All filters are optional and combine with AND. Supported fields are `filename`, 
 | `no_context` | No matching chunks passed the filters or threshold |
 | `unverified` | No supported draft survived review |
 
-These are HTTP 200 chat outcomes. HTTP 401 indicates invalid authentication, 413 a size limit, 422 invalid input and 503 an unavailable dependency or invalid provider output. `GET /health` checks collection availability and provider key configuration without spending tokens. It cannot verify provider credentials or quota.
+These are HTTP 200 chat outcomes. HTTP 401 indicates invalid authentication, 413 a size limit, 422 invalid input and 503 an unavailable dependency or invalid provider output. `GET /health` checks collection availability without spending tokens. In the demo it returns `{"status":"ok","demo_mode":true}`.
 
 ## Configuration
 
@@ -153,12 +177,13 @@ Environment variables override `.env`. See [.env.example](.env.example) for defa
 
 | Variable | Purpose |
 | --- | --- |
+| `DEMO_MODE` | Defaults to `true`. Set to `false` and provide a key to enable live model calls |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL` | Provider credentials and API root including the version path |
 | `CHAT_MODEL` | Routing, generation and grading model |
-| `EMBEDDING_MODEL`, `EMBEDDING_SIZE` | Embedding model and expected output dimension |
+| `EMBEDDING_MODEL`, `EMBEDDING_SIZE` | Live embedding model and expected output dimension |
 | `QDRANT_URL`, `QDRANT_API_KEY`, `QDRANT_PATH` | Remote server connection or embedded directory |
 | `COLLECTION` | Qdrant collection name |
-| `MIN_SCORE` | Minimum cosine score for semantic queries, default 0.25 |
+| `MIN_SCORE` | Live semantic search threshold, default 0.25. Demo uses 0.001 followed by keyword matching |
 | `MAX_UPLOAD_BYTES` | File size cap, default 5 MiB, configurable up to 20 MiB |
 | `API_KEY` | Optional shared key for both POST routes, entered manually in Streamlit |
 | `RAG_API_URL` | API root as seen from Streamlit, default `http://127.0.0.1:8000`. Compose overrides this value |
@@ -168,7 +193,7 @@ Use a fresh collection and re-ingest when changing the embedding model, even if 
 ## Deployment considerations
 
 - This service assumes one trusted document collection. Every authorized caller can access every document. Enable `API_KEY`, apply TLS, rate limits and access controls at the gateway, and isolate tenants before sharing it. Metadata filters do not provide authorization.
-- The embedding provider receives extracted text. Chat requests include questions and, when needed, retrieved excerpts. Qdrant stores plaintext chunks. Use approved providers and configure storage access, encryption, retention and backups for your data.
+- In live mode the embedding provider receives extracted text. Chat requests include questions and, when needed, retrieved excerpts. Qdrant stores plaintext chunks in both modes. Use approved providers and configure storage access, encryption, retention and backups for your data.
 - PDFs must contain extractable text. OCR and encrypted documents are unsupported. Limits include 150 PDF pages, 240,000 extracted characters and 256 chunks per upload. Use isolated workers with resource limits for untrusted PDFs. Compressed files can consume significant memory during extraction.
 - The SDK uses a 30-second timeout and one retry per call. A graph invocation may make multiple calls. Set gateway timeouts and quotas accordingly. The trace contains step labels and counts, with no private model reasoning.
 
@@ -182,4 +207,4 @@ uv run mypy
 uv run pytest
 ```
 
-The tests run without model credentials. They exercise the real graph, temporary Qdrant storage, PDF extraction, metadata filtering, persistence, citation rejection and bounded retries. Streamlit tests use a simulated API. Provider calls are mocked. GitHub Actions runs the checks on Python 3.11 and 3.12 and starts the Compose stack with a placeholder key to check both services and connectivity from the UI to the API.
+The tests run without model credentials. They exercise the graph, temporary Qdrant storage, PDF extraction, metadata filters, persistence, citation rejection, bounded retries and automatic demo selection. Live provider calls are mocked. GitHub Actions runs the checks on Python 3.11 and 3.12. It also starts Compose without an env file and drives Streamlit through indexing, retrieval and answer verification against the running API and Qdrant.

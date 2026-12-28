@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import Settings
+from app.demo import DemoProvider
 from app.documents import DocumentLimit, InvalidDocument, parse
 from app.graph import AgentGraph
 from app.models import Answer, DependencyError, Question, UploadResult
@@ -64,6 +65,17 @@ class RequestGuard:
 
 def create_app(settings: Settings | None = None, provider: Provider | None = None) -> FastAPI:
     config = settings or Settings()
+    demo = provider is None and config.use_demo
+    storage = config
+    if demo:
+        # Never mix local hash vectors and provider embeddings, even at the same dimension.
+        storage = config.model_copy(
+            update={
+                "collection": f"{config.collection}_demo_v1",
+                "embedding_size": DemoProvider.DIMENSIONS,
+                "min_score": 0.001,
+            }
+        )
     store: Store
     model: Provider
     graph: AgentGraph
@@ -71,9 +83,9 @@ def create_app(settings: Settings | None = None, provider: Provider | None = Non
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         nonlocal store, model, graph
-        store = Store(config)
+        store = Store(storage)
         try:
-            model = provider or OpenAIProvider(config)
+            model = provider or (DemoProvider() if demo else OpenAIProvider(config))
             try:
                 graph = AgentGraph(model, store)
                 yield
@@ -93,10 +105,10 @@ def create_app(settings: Settings | None = None, provider: Provider | None = Non
         )
 
     @api.get("/health")
-    def health() -> dict[str, str]:
-        if not store.ready() or (provider is None and not config.openai_api_key):
-            raise HTTPException(503, "Check Qdrant and model configuration")
-        return {"status": "ok"}
+    def health() -> dict[str, str | bool]:
+        if not store.ready():
+            raise HTTPException(503, "Check Qdrant configuration")
+        return {"status": "ok", "demo_mode": demo}
 
     @api.post("/documents/upload", status_code=201)
     def upload(file: Annotated[UploadFile, File()]) -> UploadResult:

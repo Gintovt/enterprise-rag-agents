@@ -74,7 +74,7 @@ QUESTION = {"question": "How did revenue change?"}
 
 
 def test_grounding_retry_and_sources(client: TestClient, model: FakeProvider) -> None:
-    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/health").json() == {"status": "ok", "demo_mode": False}
     document = upload(client)
     upload(client, "legal.txt", "Legal obligations.")
     model.replies.extend([DOC, WRONG, REJECT, CORRECT, PASS])
