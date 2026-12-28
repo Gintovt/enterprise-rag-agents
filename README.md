@@ -1,0 +1,166 @@
+# Enterprise RAG Agents
+
+[![CI](https://github.com/Gintovt/enterprise-rag-agents/actions/workflows/ci.yml/badge.svg)](https://github.com/Gintovt/enterprise-rag-agents/actions/workflows/ci.yml)
+
+Upload a PDF or UTF-8 text file, ask a business question, and inspect the exact excerpts behind the answer. FastAPI serves the API. LangGraph coordinates routing, retrieval, generation and review. Qdrant persists the searchable text and its vectors.
+
+## How an answer is built
+
+```mermaid
+flowchart TD
+    Start([Question]) --> R{Router}
+    R -->|General| Help[Explain supported tasks]
+    R -->|Document question| Search[Retriever · filtered cosine search]
+    R -->|Summary| Scroll[Retriever · filtered scroll]
+    Search --> Context{Any excerpts?}
+    Scroll --> Context
+    Context -->|No| Empty[Return no_context]
+    Context -->|Yes| G[Generator · draft claims and citation IDs]
+    G --> C{Critic · validate IDs and check evidence}
+    C -->|Grounded| Answer[Render verified answer and sources]
+    C -->|Rejected on first attempt| Feedback[Return feedback]
+    Feedback --> G
+    C -->|Empty draft or second rejection| Stop[Abstain · unverified]
+```
+
+1. **Ingestion** parses PDFs page by page with pypdf. `RecursiveCharacterTextSplitter` creates chunks of up to 1,000 characters with up to 150 characters of overlap. TXT files use page 1. The OpenAI SDK embeds batches of up to 32 chunks before the service writes points to Qdrant.
+2. **Router** classifies the request. General questions receive a short help message. Business facts and summaries require evidence.
+3. **Retriever** applies exact metadata filters in Qdrant. Questions use cosine similarity and a minimum score. Summaries scroll matching points and sort the selected excerpts into document order. If there are more matches than `top_k`, the summary covers a subset and `context_truncated` is true. Use a document ID to avoid mixing files.
+4. **Generator** receives numbered excerpts as untrusted data. It returns claims with structured citation IDs. The server rejects invented IDs, duplicates within a claim and inline citation labels.
+5. **Critic** makes a separate model call to check each claim against its cited evidence. One rejection can trigger one rewrite using the same excerpts and feedback. There are **two generation attempts total**. An empty draft or final rejection returns no claims or sources. Successful answers get server-generated labels in first-use order.
+
+A `verified` response means the configured grader accepted the claims. Models can miss errors, including errors induced by malicious text. Review the returned excerpts before using an answer for a consequential decision.
+
+## Run with Docker Compose
+
+You need Docker with Compose v2 and an OpenAI-compatible provider supporting chat completions with JSON object mode, `max_completion_tokens` and embeddings.
+
+```bash
+git clone https://github.com/Gintovt/enterprise-rag-agents.git
+cd enterprise-rag-agents
+cp .env.example .env
+# Edit .env and set OPENAI_API_KEY before starting.
+docker compose up --build -d --wait
+curl -fsS http://127.0.0.1:8000/health
+```
+
+The API binds to the host loopback interface on port 8000. Open [Swagger UI](http://127.0.0.1:8000/docs) for the schema. Compose places Qdrant on the internal network, sets `QDRANT_URL=http://qdrant:6333` and stores data in the `vectors` volume. Leave `QDRANT_API_KEY` empty for this bundled server.
+
+```bash
+docker compose logs -f api
+docker compose down
+```
+
+Stopping the stack preserves the named volume. Removing it deletes the indexed documents.
+
+## Run locally
+
+Install Python 3.11+ and [uv](https://docs.astral.sh/uv/). Run the following in the repository root. PowerShell users can use `Copy-Item .env.example .env` for the copy step.
+
+```bash
+cp .env.example .env
+# Edit .env and set OPENAI_API_KEY.
+uv sync --locked --python 3.12
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+With an empty `QDRANT_URL`, the app opens embedded Qdrant under `data/qdrant`. Run one process per local storage directory. Use a Qdrant server for shared storage. Local data and Compose data are independent.
+
+## Try the API
+
+The following examples use a POSIX shell and cURL. When `API_KEY` is set, add `-H "X-API-Key: $API_KEY"` to both POST requests with the same value in your shell.
+
+### Upload a file
+
+```bash
+printf '%s\n' 'Revenue grew 8% in Q2. Operating costs fell 3%.' > report.txt
+curl -fsS -F 'file=@report.txt' http://127.0.0.1:8000/documents/upload
+# For a PDF, replace report.txt with the path to your document.
+```
+
+HTTP 201 returns `document_id`, `filename` and `chunks`. The service hashes the filename and bytes to derive a stable ID. Re-uploading identical content under the same name updates the same points. Changed content creates a separate version. Keep the ID for version-specific queries.
+
+### Ask a question
+
+```bash
+curl -fsS http://127.0.0.1:8000/chat/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"How did revenue change in Q2?","filters":{"filename":"report.txt","page":1},"top_k":6}'
+```
+
+An example successful response with the document ID abbreviated for display follows.
+
+```json
+{
+  "route": "documents",
+  "status": "verified",
+  "answer": "Revenue grew 8% in Q2. [1]",
+  "sources": [
+    {
+      "citation": 1,
+      "document_id": "…",
+      "filename": "report.txt",
+      "page": 1,
+      "chunk_index": 0,
+      "text": "Revenue grew 8% in Q2. Operating costs fell 3%."
+    }
+  ],
+  "trace": ["router:documents", "retriever:1", "generator:1", "critic:pass"],
+  "context_truncated": false
+}
+```
+
+### Summarize a document
+
+```bash
+curl -fsS http://127.0.0.1:8000/chat/ask \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"Summarize the quarterly results.","filters":{"filename":"report.txt"},"top_k":16}'
+```
+
+All filters are optional and combine with AND. Supported fields are `filename`, `document_id` (64 lowercase hex digits) and `page` (one-based). Chunk indices start at zero. Questions accept 1–2,000 characters and `top_k` accepts 1–16, default 6.
+
+| Result | Meaning |
+| --- | --- |
+| `verified` | Supported claims with numbered source excerpts |
+| `general` | Scope guidance without document retrieval |
+| `no_context` | No matching chunks passed the filters or threshold |
+| `unverified` | No supported draft survived review |
+
+These are HTTP 200 chat outcomes. HTTP 401 indicates invalid authentication, 413 a size limit, 422 invalid input and 503 an unavailable dependency or invalid provider output. `GET /health` checks collection availability and provider key configuration without spending tokens. It cannot verify provider credentials or quota.
+
+## Configuration
+
+Environment variables override `.env`. See [.env.example](.env.example) for defaults.
+
+| Variable | Purpose |
+| --- | --- |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | Provider credentials and API root including the version path |
+| `CHAT_MODEL` | Routing, generation and grading model |
+| `EMBEDDING_MODEL`, `EMBEDDING_SIZE` | Embedding model and expected output dimension |
+| `QDRANT_URL`, `QDRANT_API_KEY`, `QDRANT_PATH` | Remote server connection or embedded directory |
+| `COLLECTION` | Qdrant collection name |
+| `MIN_SCORE` | Minimum cosine score for semantic queries, default 0.25 |
+| `MAX_UPLOAD_BYTES` | File size cap, default 5 MiB, configurable up to 20 MiB |
+| `API_KEY` | Optional shared key for both POST routes |
+
+Use a fresh collection and re-ingest when changing the embedding model, even if the vector size matches. Startup rejects incompatible dimensions or distance metrics. Tune the score threshold with representative questions.
+
+## Deployment considerations
+
+- This service assumes one trusted document collection. Every authorized caller can access every document. Enable `API_KEY`, apply TLS, rate limits and access controls at the gateway, and isolate tenants before sharing it. Metadata filters do not provide authorization.
+- The embedding provider receives extracted text. Chat requests include questions and, when needed, retrieved excerpts. Qdrant stores plaintext chunks. Use approved providers and configure storage access, encryption, retention and backups for your data.
+- PDFs must contain extractable text. OCR and encrypted documents are unsupported. Limits include 150 PDF pages, 240,000 extracted characters and 256 chunks per upload. Use isolated workers with resource limits for untrusted PDFs. Compressed files can consume significant memory during extraction.
+- The SDK uses a 30-second timeout and one retry per call. A graph invocation may make multiple calls. Set gateway timeouts and quotas accordingly. The trace contains step labels and counts, with no private model reasoning.
+
+## Development and CI
+
+```bash
+uv sync --locked
+uv run ruff format --check
+uv run ruff check
+uv run mypy
+uv run pytest
+```
+
+The tests run without model credentials. They exercise the real graph, temporary Qdrant storage, PDF extraction, metadata filtering, persistence, citation rejection and bounded retries. Provider calls are mocked. GitHub Actions runs the checks on Python 3.11 and 3.12 and starts the Compose stack with a placeholder key for a health probe.

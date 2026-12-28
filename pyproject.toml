@@ -1,0 +1,41 @@
+[project]
+name = "enterprise-rag-agents"
+version = "1.0.0"
+description = "Document question answering with LangGraph and citation verification"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.121,<1",
+  "langchain-text-splitters>=1,<2",
+  "langgraph>=1.0.5,<2",
+  "openai>=2.10,<3",
+  "pydantic-settings>=2.10,<3",
+  "pypdf>=6.5,<7",
+  "python-multipart>=0.0.22,<1",
+  "qdrant-client>=1.16,<2",
+  "uvicorn>=0.38,<1",
+]
+
+[dependency-groups]
+dev = [
+  "httpx>=0.28,<1",
+  "mypy>=1.18,<2",
+  "pytest>=9,<10",
+  "ruff>=0.14,<1",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+files = ["app", "tests"]
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
